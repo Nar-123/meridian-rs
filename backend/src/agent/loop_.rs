@@ -63,13 +63,10 @@ impl AgentLoop {
 
         // Fetch real wallet balance for agent prompt
         let portfolio_json = {
-            let rpc = config
-                .api
-                .helius_rpc_url
-                .as_deref()
-                .unwrap_or("https://api.mainnet-beta.solana.com");
+            let rpc = crate::tools::meteora_native::resolve_rpc_url(config);
             let helius_key = config.api.helius_api_key.as_deref().unwrap_or("");
-            match crate::tools::wallet::get_wallet_balances(rpc, wallet_address, helius_key).await {
+            match crate::tools::wallet::get_wallet_balances(&rpc, wallet_address, helius_key).await
+            {
                 Ok(bal) => serde_json::json!({"sol": bal.sol, "usd": bal.total_usd}).to_string(),
                 Err(_) => r#"{"sol": 0, "note": "balance fetch failed"}"#.to_string(),
             }

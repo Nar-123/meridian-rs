@@ -18,7 +18,13 @@ const getProvider = (): PhantomProvider | null => {
   return p?.isPhantom ? p : p ?? null;
 };
 
-export const LockScreen = ({ onAuthed }: { onAuthed: (pubkey: string) => void }) => {
+export const LockScreen = ({
+  onAuthed,
+  reason,
+}: {
+  onAuthed: (pubkey: string) => void;
+  reason?: string;
+}) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [pwStatus, setPwStatus] = useState<'idle' | 'verifying'>('idle');
@@ -136,7 +142,11 @@ export const LockScreen = ({ onAuthed }: { onAuthed: (pubkey: string) => void })
           </button>
         )}
 
-        {error ? <p className="lock-error">{error}</p> : <p className="lock-hint">Password works on any device — no gas</p>}
+        {error ? (
+          <p className="lock-error">{error}</p>
+        ) : (
+          <p className="lock-hint">{reason ?? 'Password works on any device — no gas'}</p>
+        )}
       </div>
     </div>
   );

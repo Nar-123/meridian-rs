@@ -255,6 +255,30 @@ pub struct RecentEvent {
     pub details: String,
 }
 
+/// Union two event lists instead of one replacing the other — the same
+/// concurrency hazard `save()`'s position merge exists for, applied to
+/// `recent_events`. `timestamp` is an RFC3339 string (from `Utc::now().to_rfc3339()`),
+/// which sorts correctly as plain text, so no parsing is needed to order by
+/// time. Exact duplicates (an event both sides already agree on, e.g. after a
+/// prior successful merge) collapse to one; the newest `MAX_RECENT_EVENTS`
+/// survive the trim, same cap `push_event` enforces on a single list.
+fn merge_recent_events(disk: Vec<RecentEvent>, mine: &[RecentEvent]) -> Vec<RecentEvent> {
+    let mut merged = disk;
+    merged.extend(mine.iter().cloned());
+    merged.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    merged.dedup_by(|a, b| {
+        a.timestamp == b.timestamp
+            && a.event_type == b.event_type
+            && a.pool_address == b.pool_address
+            && a.details == b.details
+    });
+    if merged.len() > MAX_RECENT_EVENTS {
+        let excess = merged.len() - MAX_RECENT_EVENTS;
+        merged.drain(..excess);
+    }
+    merged
+}
+
 // ─── Position State ─────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -366,7 +390,18 @@ impl PositionState {
                         disk.positions.insert(id.clone(), pos.clone());
                     }
                 }
-                disk.recent_events = self.recent_events.clone();
+                // Same last-writer-wins hazard as positions, but this field had
+                // no merge at all: whichever of the four tasks saved last simply
+                // replaced recent_events outright. A task that loaded its copy
+                // before a deploy (and so still has an empty/stale list) saving
+                // moments after the deploy's own save silently erased the just-
+                // pushed Deploy event — positions stayed correct (they merge),
+                // but the activity feed and portfolio "last close" would go
+                // blank or stale for no visible reason.
+                disk.recent_events = merge_recent_events(
+                    std::mem::take(&mut disk.recent_events),
+                    &self.recent_events,
+                );
                 disk.last_updated = self.last_updated.clone();
                 disk
             }
@@ -482,6 +517,20 @@ impl PositionState {
     /// Mark a position as closed with a PnL value.
     pub fn record_close(&mut self, id: &str, pnl: f64, reason: Option<&str>) {
         if let Some(p) = self.positions.get_mut(id) {
+            // Best-effort backfill: a position that closes very fast (e.g. an
+            // immediate over-extended-RSI exit — a separate check from the
+            // trailing-TP system) can close before its first peak ever
+            // finishes the 15s confirmation window, leaving peak_pnl_pct null
+            // forever even though it clearly went positive enough to trigger
+            // that exit. No further poll will run for a closed position, so
+            // this is the last chance to record it. Doesn't touch
+            // trailing_active or any exit decision — purely fills in the
+            // historical record.
+            if p.trailing.peak_pnl_pct.is_none() {
+                if let Some(pending) = p.trailing.pending_peak_confirmation.take() {
+                    p.trailing.peak_pnl_pct = Some(pending.pnl_at_detection);
+                }
+            }
             p.status = PositionStatus::Closed;
             p.pnl_sol = Some(pnl);
             p.closed_at = Some(Utc::now().to_rfc3339());
@@ -920,8 +969,9 @@ pub fn get_deterministic_close_rule(
 /// 2. If current PnL is a new peak, queue it for confirmation.
 /// 3. If trailing is active and drop from peak exceeds the threshold, queue the drop.
 ///
-/// The caller should call `resolve_pending_peak()` and `resolve_pending_trailing_drop()`
-/// on subsequent polls to confirm/reject queued states.
+/// The caller should call `resolve_pending_peak_with_pnl()` and
+/// `resolve_pending_trailing_drop()` on subsequent polls to confirm/reject
+/// queued states.
 pub fn update_trailing_state(
     pos: &mut TrackedPosition,
     current_pnl_pct: f64,
@@ -982,56 +1032,6 @@ pub fn queue_peak_confirmation(pos: &mut TrackedPosition, current_pnl_pct: f64) 
         pnl_at_detection: current_pnl_pct,
         queued_at_ms: now.timestamp_millis(),
     });
-}
-
-/// Resolve a pending peak confirmation.
-/// If peak was queued >= 15s ago AND current_pnl >= peak * 0.85, confirm it.
-/// Otherwise, reject (clear pending, do not update peak).
-///
-/// Returns (confirmed: bool, peak_value: Option<f64>)
-pub fn resolve_pending_peak(pos: &mut TrackedPosition) -> (bool, Option<f64>) {
-    let pending = match pos.trailing.pending_peak_confirmation.take() {
-        Some(p) => p,
-        None => return (false, None),
-    };
-
-    let now_ms = epoch_ms();
-    let elapsed_ms = now_ms - pending.queued_at_ms;
-    let wait_ms = (PEAK_CONFIRMATION_WAIT_SECONDS * 1000) as i64;
-
-    if elapsed_ms < wait_ms {
-        // Not enough time passed — put it back (shouldn't normally happen in normal flow)
-        pos.trailing.pending_peak_confirmation = Some(pending);
-        return (false, None);
-    }
-
-    // We don't have current_pnl_pct here; caller must provide it.
-    // This function is designed so the caller calls it and passes current_pnl_pct separately.
-    // Actually, let's redesign: the resolve function should accept current_pnl_pct.
-    // But to match the API spec, let's check if we can get it from the pending confirmation.
-    //
-    // Actually the task spec says: "resolve_pending_peak(pos) — if peak was queued >= 15s ago
-    // AND current_pnl >= peak * 0.85, confirm it; else reject"
-    //
-    // We need current_pnl from the caller. Let's pass it via a different approach:
-    // We'll check if the pending peak itself was high enough relative to detection time.
-    // Actually, the JS version passes currentPnlPct as parameter. Let's adjust:
-    // We'll store a flag and the caller checks after.
-
-    // Since we can't easily pass current_pnl_pct in this API shape,
-    // let's always clear the pending and let the caller re-evaluate.
-    // The actual resolution happens in the poll loop which has access to current data.
-    //
-    // For correctness, we use the queued data itself as a proxy:
-    // If enough time has passed, we assume the peak is legitimate if it's still higher
-    // than the current stored peak. We set it directly since the caller's update loop
-    // will re-evaluate on the next tick anyway.
-
-    // Actually let's just store it and let the resolve function take the current value.
-    // Re-implement to match spec better:
-
-    pos.trailing.pending_peak_confirmation = Some(pending);
-    (false, None)
 }
 
 /// Resolve a pending peak confirmation with the current PnL value.
@@ -1272,6 +1272,97 @@ mod tests {
         }
     }
 
+    fn test_event(ts: &str, details: &str) -> RecentEvent {
+        RecentEvent {
+            timestamp: ts.to_string(),
+            event_type: EventType::Deploy,
+            pool_address: "pool-1".to_string(),
+            details: details.to_string(),
+        }
+    }
+
+    fn unique_state_path(label: &str) -> String {
+        std::env::temp_dir()
+            .join(format!(
+                "meridian-rs-recent-events-{}-{}-{}.json",
+                label,
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ))
+            .to_string_lossy()
+            .to_string()
+    }
+
+    #[test]
+    fn merge_recent_events_unions_and_sorts_by_timestamp() {
+        let disk = vec![test_event("2026-01-01T00:00:00Z", "older")];
+        let mine = vec![test_event("2026-01-01T00:00:05Z", "newer")];
+        let merged = merge_recent_events(disk, &mine);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].details, "older");
+        assert_eq!(merged[1].details, "newer");
+    }
+
+    #[test]
+    fn merge_recent_events_dedupes_exact_duplicates() {
+        let shared = test_event("2026-01-01T00:00:00Z", "same event");
+        let disk = vec![shared.clone()];
+        let mine = vec![shared];
+        let merged = merge_recent_events(disk, &mine);
+        assert_eq!(merged.len(), 1);
+    }
+
+    #[test]
+    fn merge_recent_events_trims_to_max_after_merge() {
+        let disk: Vec<RecentEvent> = (0..MAX_RECENT_EVENTS)
+            .map(|i| test_event(&format!("2026-01-01T00:00:{:02}Z", i), "old"))
+            .collect();
+        let mine = vec![test_event("2026-01-01T00:01:00Z", "newest")];
+        let merged = merge_recent_events(disk, &mine);
+        assert_eq!(merged.len(), MAX_RECENT_EVENTS);
+        assert_eq!(
+            merged.last().unwrap().details,
+            "newest",
+            "the cap must drop the oldest entries, never the newest"
+        );
+    }
+
+    #[test]
+    fn save_merges_recent_events_instead_of_a_stale_task_erasing_them() {
+        // The exact regression: two tasks each hold their own in-memory
+        // PositionState. Task A deploys (adds a position + a Deploy event) and
+        // saves. Task B loaded its copy earlier — before that deploy — so its
+        // recent_events is still the old/empty list, and it saves afterward.
+        // Before the fix, task B's save blindly replaced recent_events with its
+        // stale copy, erasing the event task A had just recorded (positions
+        // survived because they already merge). After the fix, task B's save
+        // must merge and keep task A's event.
+        let path = unique_state_path("race");
+
+        let mut task_a = PositionState::default();
+        task_a.add(test_position()); // pushes a Deploy event internally
+        assert_eq!(task_a.recent_events.len(), 1);
+        task_a.save(&path).expect("task A save should succeed");
+
+        // Task B's in-memory snapshot predates the deploy: no position, no event.
+        let task_b = PositionState::default();
+        task_b.save(&path).expect("task B save should succeed");
+
+        let on_disk = PositionState::load(&path).expect("state should reload");
+        assert_eq!(
+            on_disk.recent_events.len(),
+            1,
+            "task B's stale save must not have erased task A's Deploy event"
+        );
+        assert_eq!(on_disk.recent_events[0].event_type, EventType::Deploy);
+        assert!(
+            on_disk.positions.contains_key("test-pos-1"),
+            "the position itself must also have survived (already covered by the existing merge)"
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
     #[test]
     fn test_sanitize_stored_text() {
         assert_eq!(
@@ -1344,6 +1435,53 @@ mod tests {
         let pos = state.positions.get("test-pos-1").unwrap();
         assert_eq!(pos.status, PositionStatus::Closed);
         assert_eq!(pos.pnl_sol, Some(0.1));
+    }
+
+    #[test]
+    fn record_close_backfills_peak_from_an_unresolved_pending_confirmation() {
+        // A position that closes (e.g. via the separate over-extended-RSI
+        // exit) before its first peak finishes the 15s confirmation window
+        // used to leave peak_pnl_pct null forever, even though it clearly
+        // went positive enough to trigger that exit — no further poll runs
+        // once the position is closed, so record_close() is the last chance
+        // to capture it.
+        let mut state = PositionState::default();
+        let mut pos = test_position();
+        pos.trailing.peak_pnl_pct = None;
+        pos.trailing.pending_peak_confirmation = Some(PendingConfirmation {
+            detected_at: Utc::now().to_rfc3339(),
+            pnl_at_detection: 0.03,
+            queued_at_ms: epoch_ms(),
+        });
+        state.add(pos);
+
+        state.record_close("test-pos-1", 0.00024, None);
+
+        let pos = state.positions.get("test-pos-1").unwrap();
+        assert_eq!(pos.trailing.peak_pnl_pct, Some(0.03));
+        assert!(pos.trailing.pending_peak_confirmation.is_none());
+    }
+
+    #[test]
+    fn record_close_leaves_an_already_confirmed_peak_untouched() {
+        let mut state = PositionState::default();
+        let mut pos = test_position();
+        pos.trailing.peak_pnl_pct = Some(2.5);
+        pos.trailing.pending_peak_confirmation = Some(PendingConfirmation {
+            detected_at: Utc::now().to_rfc3339(),
+            pnl_at_detection: 9.9,
+            queued_at_ms: epoch_ms(),
+        });
+        state.add(pos);
+
+        state.record_close("test-pos-1", 0.05, None);
+
+        let pos = state.positions.get("test-pos-1").unwrap();
+        assert_eq!(
+            pos.trailing.peak_pnl_pct,
+            Some(2.5),
+            "an already-confirmed peak must never be overwritten by a still-pending candidate"
+        );
     }
 
     #[test]

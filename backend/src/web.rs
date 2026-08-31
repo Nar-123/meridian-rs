@@ -753,10 +753,10 @@ async fn get_balance(
         Ok(config) => config,
         Err(error) => return Json(json_error("balance", error)),
     };
-    let rpc_url = config.api.helius_rpc_url.as_deref().unwrap_or_default();
+    let rpc_url = crate::tools::meteora_native::resolve_rpc_url(&config);
     let helius_api_key = config.api.helius_api_key.as_deref().unwrap_or_default();
     Json(
-        match get_wallet_balances(rpc_url, &wallet, helius_api_key).await {
+        match get_wallet_balances(&rpc_url, &wallet, helius_api_key).await {
             Ok(balance) => json!({"success": true, "command": "balance", "data": balance}),
             Err(error) => json_error("balance", error),
         },

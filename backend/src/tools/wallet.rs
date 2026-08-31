@@ -291,12 +291,24 @@ fn safe_f64(val: &serde_json::Value) -> f64 {
 }
 
 /// Get the Jupiter API key from config or fallback.
+///
+/// Same empty-but-present trap as the LLM credential lookups: `.env.example`
+/// ships `JUPITER_API_KEY=` blank, and `std::env::var` returns `Ok("")` for
+/// that (not `Err`), so the old `.or_else` never reached `DEFAULT_JUPITER_API_KEY`
+/// — every deploy sent Jupiter requests with no `x-api-key` header at all
+/// (every call site here guards with `if !jupiter_api_key.is_empty()`),
+/// hitting the fully public rate limit instead of the shared default key's.
 fn get_jupiter_api_key(config: &Config) -> String {
     config
         .jupiter
         .api_key
         .clone()
-        .or_else(|| std::env::var("JUPITER_API_KEY").ok())
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("JUPITER_API_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
         .unwrap_or_else(|| DEFAULT_JUPITER_API_KEY.to_string())
 }
 
@@ -376,18 +388,13 @@ pub async fn get_wallet_balances(
     };
 
     // ── SOL balance (lamports) ───────────────────────────────────
+    // A failed getBalance must not read as "wallet is empty": that reading fed
+    // straight into the deploy gate and turned a transient RPC 429 into a false
+    // "Not enough SOL (0.00)" that silently skipped every deploy for hours while
+    // the wallet held real funds. Propagate the failure instead of a fake zero.
     let Some(sol_result) = rpc_call(&client, rpc, "getBalance", serde_json::json!([pubkey])).await
     else {
-        return Ok(WalletBalances {
-            wallet: Some(pubkey.to_string()),
-            sol: 0.0,
-            sol_price: 0.0,
-            sol_usd: 0.0,
-            usdc: 0.0,
-            tokens: vec![],
-            total_usd: 0.0,
-            error: Some("RPC getBalance request failed".to_string()),
-        });
+        anyhow::bail!("RPC getBalance request failed");
     };
     let lamports = sol_result
         .get("value")
@@ -517,24 +524,32 @@ pub async fn resolve_mint_decimals(
     if mint == SOL_MINT {
         return Ok(9);
     }
-    let rpc_url = config
-        .api
-        .helius_rpc_url
-        .as_deref()
-        .unwrap_or("https://api.mainnet-beta.solana.com");
+    // Route through the RPC rotation instead of the raw configured URL: a
+    // pinned primary means every decimals lookup fails during an outage even
+    // though the healthy spare could answer, and the exit gate below reads
+    // that failure as "refuse deploy" — a good candidate lost to an endpoint
+    // problem that was already solved elsewhere.
+    let rpc_url = crate::tools::meteora_native::resolve_rpc_url(config);
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "getTokenSupply",
         "params": [mint],
     });
-    let value: serde_json::Value = client
-        .post(rpc_url)
+    let resp = client
+        .post(&rpc_url)
         .json(&body)
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| anyhow!("getTokenSupply request failed: {}", e))?
+        .map_err(|e| anyhow!("getTokenSupply request failed: {}", e))?;
+
+    // A non-2xx body is whatever the gateway sent on the way to rejecting the
+    // request, not a JSON-RPC response — parsing it first produces the same
+    // misleading "parse failed" the getProgramAccounts path used to give.
+    crate::tools::meteora_native::ensure_rpc_http_ok("getTokenSupply", resp.status().as_u16())?;
+
+    let value: serde_json::Value = resp
         .json()
         .await
         .map_err(|e| anyhow!("getTokenSupply parse failed: {}", e))?;
@@ -635,12 +650,27 @@ pub fn exit_quote_url(mint: &str, token_amount_raw: u64) -> String {
 /// Exit cost dominates this strategy: measured at 1.49% per round trip against
 /// an edge of 0.24%, and not predictable from TVL — two candidates within $30k
 /// of each other quoted 0.537% and 6.824%. So it gets quoted, not guessed.
-pub async fn exit_price_impact_quote(mint: &str, token_amount_raw: u64) -> ExitQuote {
+pub async fn exit_price_impact_quote(
+    config: &Config,
+    mint: &str,
+    token_amount_raw: u64,
+) -> ExitQuote {
     if token_amount_raw == 0 {
         return ExitQuote::Rejected("exit token amount resolved to zero".to_string());
     }
     let url = exit_quote_url(mint, token_amount_raw);
-    let resp = match reqwest::Client::new().get(&url).send().await {
+    // Unauthenticated requests to this endpoint share Jupiter's public,
+    // heavily-throttled per-IP rate limit — fine for one bot polling
+    // occasionally, but two bots on the same VPS now hit 429 on nearly every
+    // deploy attempt because every other exit-gate check on this path (the
+    // actual swap builder just below) already sends this same key and never
+    // gets rate-limited. This call was the one path that forgot it.
+    let jupiter_api_key = get_jupiter_api_key(config);
+    let mut req_builder = reqwest::Client::new().get(&url);
+    if !jupiter_api_key.is_empty() {
+        req_builder = req_builder.header("x-api-key", &jupiter_api_key);
+    }
+    let resp = match req_builder.send().await {
         Ok(r) => r,
         Err(e) => return ExitQuote::Unavailable(format!("request failed: {e}")),
     };
@@ -979,6 +1009,16 @@ fn dust_sweep_gate() -> &'static std::sync::Mutex<Option<std::time::Instant>> {
     G.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// Mints the sweeper has confirmed it can never swap (decimals unreadable —
+/// typically a rugged/closed mint) so it stops retrying them every cooldown
+/// window forever. In-memory only: cleared on restart, which just costs one
+/// more wasted attempt if the mint is still bad, not a correctness issue.
+fn unswappable_dust_mints() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static G: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    G.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 /// Best-effort dust sweep: swap any non-SOL SPL token left in the wallet
 /// (leftovers from closed/adopted positions that the single post-close swap
 /// snapshot missed) back to SOL. Skips SOL/wSOL and the base mints of
@@ -1099,6 +1139,11 @@ pub async fn sweep_dust_to_sol(
         if keep_mints.contains(&mint) || keep_mints.contains(&t.mint) {
             continue; // base token of an open position — leave it
         }
+        if let Ok(bad) = unswappable_dust_mints().lock() {
+            if bad.contains(&mint) {
+                continue;
+            }
+        }
         crate::utils::logger::module::info(
             "dust",
             &format!("sweeping {} {} → SOL", t.balance, t.symbol),
@@ -1109,10 +1154,30 @@ pub async fn sweep_dust_to_sol(
                 "dust",
                 &format!("{} not routable yet (dust) — will retry later", t.symbol),
             ),
-            Err(e) => crate::utils::logger::module::warn(
-                "dust",
-                &format!("swap {} failed: {}", t.symbol, e),
-            ),
+            Err(e) => {
+                let msg = e.to_string();
+                // "could not resolve decimals" means the mint account itself
+                // can't be read back (commonly a rugged/closed token) — no
+                // amount of retrying fixes that, unlike a transient RPC/route
+                // failure. Stop burning a swap attempt on it every cooldown.
+                if msg.contains("could not resolve decimals") {
+                    if let Ok(mut bad) = unswappable_dust_mints().lock() {
+                        bad.insert(mint.clone());
+                    }
+                    crate::utils::logger::module::warn(
+                        "dust",
+                        &format!(
+                            "{} decimals unreadable (mint likely closed/rugged) — skipping permanently this session: {}",
+                            t.symbol, msg
+                        ),
+                    );
+                } else {
+                    crate::utils::logger::module::warn(
+                        "dust",
+                        &format!("swap {} failed: {}", t.symbol, msg),
+                    );
+                }
+            }
         }
     }
     swept
@@ -1122,6 +1187,56 @@ pub async fn sweep_dust_to_sol(
 mod tests {
     use super::*;
     use solana_sdk::signer::Signer;
+
+    #[tokio::test]
+    async fn get_wallet_balances_fails_loudly_instead_of_reporting_a_fake_zero_balance() {
+        // Regression for the RPC-outage bug: a getBalance failure used to come
+        // back as Ok(WalletBalances { sol: 0.0, .. }), which the screening cycle
+        // read as "wallet is empty" and silently skipped every deploy for hours
+        // during a real Helius 429 storm even though the wallet held 2.7+ SOL.
+        // Port 1 refuses the connection immediately — deterministic, no network.
+        let result = get_wallet_balances(
+            "http://127.0.0.1:1",
+            "11111111111111111111111111111111111111111",
+            "",
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "an unreachable RPC must fail loudly, not report a fake zero balance"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_mint_decimals_fails_loudly_when_rpc_is_unreachable() {
+        // Regression: this used to read the primary Helius URL straight off
+        // config, so a 429 on the primary failed the lookup even with a
+        // healthy spare configured. It must go through the same RPC rotation
+        // as everything else and, when that also can't be reached, fail with
+        // a real error rather than something the caller could mistake for a
+        // token that genuinely has no decimals.
+        let config = Config {
+            api: crate::config::types::ApiConfig {
+                helius_rpc_url: Some("http://127.0.0.1:1".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+
+        let result = resolve_mint_decimals(
+            &client,
+            &config,
+            "So11111111111111111111111111111111111111113",
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "an unreachable RPC must fail loudly, not silently resolve a decimals value"
+        );
+    }
 
     struct EnvGuard {
         saved: Vec<(&'static str, Option<String>)>,
@@ -1335,6 +1450,26 @@ mod tests {
         };
 
         assert_eq!(get_jupiter_api_key(&config), "jupiter-key");
+    }
+
+    #[test]
+    fn get_jupiter_api_key_falls_back_to_default_when_env_is_present_but_blank() {
+        // The exact regression: .env.example ships `JUPITER_API_KEY=` blank.
+        // Ok("") from std::env::var used to beat the .or_else fallback outright,
+        // so every Jupiter call went out with no x-api-key header at all instead
+        // of the shared default key.
+        let _env = EnvGuard::clear(&["JUPITER_API_KEY"]);
+        std::env::set_var("JUPITER_API_KEY", "");
+        let config = Config::default();
+        assert_eq!(get_jupiter_api_key(&config), DEFAULT_JUPITER_API_KEY);
+    }
+
+    #[test]
+    fn get_jupiter_api_key_uses_env_when_config_is_unset() {
+        let _env = EnvGuard::clear(&["JUPITER_API_KEY"]);
+        std::env::set_var("JUPITER_API_KEY", "my-real-key");
+        let config = Config::default();
+        assert_eq!(get_jupiter_api_key(&config), "my-real-key");
     }
 
     #[test]

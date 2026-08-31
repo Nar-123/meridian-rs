@@ -795,13 +795,9 @@ async fn main() -> Result<()> {
 
             // Fetch real wallet SOL balance
             let wallet_sol = {
-                let rpc = config_screen
-                    .api
-                    .helius_rpc_url
-                    .as_deref()
-                    .unwrap_or("https://api.mainnet-beta.solana.com");
+                let rpc = crate::tools::meteora_native::resolve_rpc_url(&config_screen);
                 let helius_key = config_screen.api.helius_api_key.as_deref().unwrap_or("");
-                match crate::tools::wallet::get_wallet_balances(rpc, &wallet_screen, helius_key)
+                match crate::tools::wallet::get_wallet_balances(&rpc, &wallet_screen, helius_key)
                     .await
                 {
                     Ok(balances) => balances.sol,

@@ -76,6 +76,48 @@ pub fn resolve_deploy_amount(args: &Value) -> (f64, bool) {
     }
 }
 
+// ─── Token-2022 trial gate ──────────────────────────────────────
+//
+// skipToken2022 stays the permanent kill switch (see run_safety_checks), but
+// while we validate that the claim/close one-shots now derive Token-2022-aware
+// ATAs correctly (wp-solana-meteora-dlmm-core 0.1.2 reads the real on-chain
+// token program per mint instead of assuming classic SPL), a small persisted
+// counter lets a bounded number of real deploys through instead of flipping
+// the switch open indefinitely.
+const TOKEN2022_TRIAL_LIMIT: u32 = 5;
+
+fn token2022_trial_path() -> PathBuf {
+    meridian_data_path("token2022-trial.json")
+}
+
+fn token2022_trial_used() -> u32 {
+    std::fs::read_to_string(token2022_trial_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["used"].as_u64())
+        .unwrap_or(0) as u32
+}
+
+/// Record one successful Token-2022 deploy against the trial budget. Called
+/// only after a real position is tracked, so an attempt that fails a later
+/// gate (fee, cooldown, exit impact) never consumes the budget.
+fn record_token2022_trial_deploy() {
+    let used = token2022_trial_used() + 1;
+    if let Err(e) = std::fs::write(
+        token2022_trial_path(),
+        json!({"used": used, "limit": TOKEN2022_TRIAL_LIMIT}).to_string(),
+    ) {
+        warn(
+            "executor",
+            &format!("failed to persist Token-2022 trial counter: {e}"),
+        );
+    }
+    info(
+        "executor",
+        &format!("Token-2022 TRIAL — deploy #{used}/{TOKEN2022_TRIAL_LIMIT} recorded"),
+    );
+}
+
 fn set_json_string_if_missing(value: &mut Value, key: &str, content: Option<&str>) {
     let Some(content) = content.filter(|text| !text.is_empty()) else {
         return;
@@ -679,9 +721,23 @@ impl ToolExecutor {
                     if let Some(base_mint) = dup_base_mint.as_deref() {
                         if crate::tools::meteora_native::is_token_2022_mint(config, base_mint).await
                         {
-                            anyhow::bail!(
-                                "Token-2022 base token {} — skipping (skipToken2022 is on)",
-                                &base_mint[..8.min(base_mint.len())]
+                            let used = token2022_trial_used();
+                            if used >= TOKEN2022_TRIAL_LIMIT {
+                                anyhow::bail!(
+                                    "Token-2022 base token {} — skipping (skipToken2022 is on, trial limit {}/{} reached)",
+                                    &base_mint[..8.min(base_mint.len())],
+                                    used,
+                                    TOKEN2022_TRIAL_LIMIT
+                                );
+                            }
+                            warn(
+                                "executor",
+                                &format!(
+                                    "Token-2022 TRIAL — letting base token {} through the gate ({}/{} used so far)",
+                                    &base_mint[..8.min(base_mint.len())],
+                                    used,
+                                    TOKEN2022_TRIAL_LIMIT
+                                ),
                             );
                         }
                     }
@@ -964,7 +1020,9 @@ impl ToolExecutor {
                             );
                         };
 
-                        match crate::tools::wallet::exit_price_impact_quote(base_mint, raw).await {
+                        match crate::tools::wallet::exit_price_impact_quote(config, base_mint, raw)
+                            .await
+                        {
                             crate::tools::wallet::ExitQuote::Impact(impact) => {
                                 if !crate::tools::wallet::exit_impact_within_limit(impact, limit) {
                                     warn(
@@ -1630,10 +1688,17 @@ impl ToolExecutor {
                 // Record in pool memory
                 if let Some(pool) = args["pool_address"].as_str() {
                     let sym = args["symbol"].as_str().unwrap_or("unknown");
+                    // Same malformed-schema shape resolve_deploy_amount() exists
+                    // for: amount_y: 0 alongside the real size in amount_sol.
+                    // Reading amount_y directly here reproduced the amount
+                    // recovery bug in this note's text (always "amount=0" on the
+                    // now-common malformed case) even after dispatch itself was
+                    // fixed to use the helper.
+                    let (amount, _) = resolve_deploy_amount(args);
                     let note = format!(
                         "DEPLOYED — bins_below={}, amount={}",
                         args["bins_below"].as_i64().unwrap_or(0),
-                        args["amount_y"].as_f64().unwrap_or(0.0),
+                        amount,
                     );
                     pool_memory.add_note(pool, "", Some(sym), &note);
                 }
@@ -1791,13 +1856,9 @@ impl ToolExecutor {
             }
             "get_wallet_balance" => {
                 let wallet = args["wallet"].as_str().unwrap_or(&self.wallet_address);
-                let rpc = config
-                    .api
-                    .helius_rpc_url
-                    .as_deref()
-                    .unwrap_or("https://api.mainnet-beta.solana.com");
+                let rpc = crate::tools::meteora_native::resolve_rpc_url(config);
                 let helius_key = config.api.helius_api_key.as_deref().unwrap_or("");
-                match get_wallet_balances(rpc, wallet, helius_key).await {
+                match get_wallet_balances(&rpc, wallet, helius_key).await {
                     Ok(mut balances) => {
                         // In dry-run, surface a simulated SOL balance when the real
                         // one is below the deploy threshold so the full flow
@@ -2397,6 +2458,26 @@ impl ToolExecutor {
                                         })),
                                         ..crate::state::positions::TrackedPosition::default()
                                     });
+
+                                    // Charge this deploy against the Token-2022
+                                    // trial budget now that it's a confirmed,
+                                    // tracked position — not at the gate check,
+                                    // so attempts that fail a later gate (fee,
+                                    // cooldown, exit impact) never consume it.
+                                    if let Some(deployed_base_mint) = result
+                                        .base_mint
+                                        .as_deref()
+                                        .or_else(|| args["base_mint"].as_str())
+                                    {
+                                        if crate::tools::meteora_native::is_token_2022_mint(
+                                            config,
+                                            deployed_base_mint,
+                                        )
+                                        .await
+                                        {
+                                            record_token2022_trial_deploy();
+                                        }
+                                    }
 
                                     // Announce the open. A close already pushes
                                     // to Telegram; without the matching open the
@@ -3434,5 +3515,32 @@ mod tests {
             !recovered,
             "absent amount_y is not the malformed-schema case worth logging"
         );
+    }
+
+    #[test]
+    fn token2022_trial_counter_persists_across_reads_and_increments() {
+        let _lock = ENV_LOCK.lock().expect("env test lock");
+        let _env = EnvGuard::clear(&["MERIDIAN_DATA_DIR"]);
+        let dir = unique_test_dir("token2022-trial-counter");
+        std::env::set_var("MERIDIAN_DATA_DIR", &dir);
+
+        assert_eq!(
+            token2022_trial_used(),
+            0,
+            "no counter file yet should read as zero used"
+        );
+
+        record_token2022_trial_deploy();
+        assert_eq!(token2022_trial_used(), 1);
+
+        record_token2022_trial_deploy();
+        record_token2022_trial_deploy();
+        assert_eq!(
+            token2022_trial_used(),
+            3,
+            "each recorded deploy should persist and accumulate"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

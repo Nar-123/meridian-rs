@@ -1823,8 +1823,6 @@ const LB_CLMM_PROGRAM_ID: &str = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo";
 /// `(position_address, lb_pair_address)`. Uses getProgramAccounts filtered by the
 /// owner field, so it sees positions even if internal state lost track of them.
 pub async fn discover_wallet_positions(config: &Config) -> Result<Vec<(String, String)>> {
-    use base64::Engine;
-
     let owner = keypair_from_secret(&wallet_secret_from_env()?)?
         .pubkey()
         .to_string();
@@ -1840,17 +1838,39 @@ pub async fn discover_wallet_positions(config: &Config) -> Result<Vec<(String, S
             "filters": [ { "memcmp": { "offset": 40, "bytes": owner } } ]
         }]
     });
-    let resp: serde_json::Value = client
+    let resp = client
         .post(&rpc_url)
         .json(&body)
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| anyhow!("getProgramAccounts request: {}", e))?
+        .map_err(|e| anyhow!("getProgramAccounts request: {}", e))?;
+
+    ensure_rpc_http_ok("getProgramAccounts", resp.status().as_u16())?;
+
+    let value: serde_json::Value = resp
         .json()
         .await
         .map_err(|e| anyhow!("getProgramAccounts parse: {}", e))?;
 
+    Ok(parse_program_accounts_positions(&value))
+}
+
+/// A non-2xx status means the response body is whatever the gateway felt like
+/// sending back on the way to rejecting the request (plain text, HTML, an
+/// empty body) — parsing it as JSON produces a misleading "parse" error that
+/// hides the real cause. Checking status first turns that into a clear
+/// "HTTP 429", matching what happened rather than how it failed to decode.
+pub(crate) fn ensure_rpc_http_ok(method: &str, status: u16) -> Result<()> {
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        anyhow::bail!("{method} HTTP {status}")
+    }
+}
+
+fn parse_program_accounts_positions(resp: &serde_json::Value) -> Vec<(String, String)> {
+    use base64::Engine;
     let mut out = Vec::new();
     if let Some(arr) = resp["result"].as_array() {
         for acc in arr {
@@ -1870,7 +1890,7 @@ pub async fn discover_wallet_positions(config: &Config) -> Result<Vec<(String, S
             out.push((pubkey.to_string(), lb_pair));
         }
     }
-    Ok(out)
+    out
 }
 
 /// Resolve a pool's (lb_pair) base token mint (token_x) on-chain.
@@ -2042,6 +2062,55 @@ mod tests {
             .expect("v2 wallet secret should parse into native SDK keypair");
 
         assert_eq!(pubkey, keypair.pubkey().to_string());
+    }
+
+    #[test]
+    fn ensure_rpc_http_ok_rejects_429_with_a_clear_status_not_a_parse_error() {
+        let err = ensure_rpc_http_ok("getProgramAccounts", 429)
+            .expect_err("429 must not be treated as success");
+        assert_eq!(err.to_string(), "getProgramAccounts HTTP 429");
+    }
+
+    #[test]
+    fn ensure_rpc_http_ok_passes_2xx() {
+        assert!(ensure_rpc_http_ok("getProgramAccounts", 200).is_ok());
+        assert!(ensure_rpc_http_ok("getProgramAccounts", 204).is_ok());
+    }
+
+    #[test]
+    fn parse_program_accounts_positions_extracts_pubkey_and_lb_pair() {
+        use base64::Engine;
+        let lb_pair_bytes = [7u8; 32];
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(lb_pair_bytes);
+        let resp = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": [
+                {
+                    "pubkey": "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
+                    "account": { "data": [data_b64, "base64"] }
+                }
+            ]
+        });
+
+        let positions = parse_program_accounts_positions(&resp);
+
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].0, "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin");
+        assert_eq!(positions[0].1, bs58::encode(lb_pair_bytes).into_string());
+    }
+
+    #[test]
+    fn parse_program_accounts_positions_returns_empty_on_an_error_shaped_response() {
+        // What a gateway-level rejection looks like once it *does* parse as
+        // JSON (no "result" field) — must degrade to no positions, not panic.
+        let resp = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": 429, "message": "Too Many Requests" }
+        });
+
+        assert!(parse_program_accounts_positions(&resp).is_empty());
     }
 
     /// Phase-1 smoke test: run the official-commons quote against a REAL mainnet

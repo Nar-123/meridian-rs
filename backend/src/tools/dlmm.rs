@@ -268,7 +268,7 @@ pub struct MyPositionsResult {
 }
 
 /// Deploy position result returned to the LLM.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeployResult {
     pub success: bool,
@@ -384,7 +384,7 @@ fn estimate_price_range(
 }
 
 /// Close position result returned to the LLM.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloseResult {
     pub success: bool,
